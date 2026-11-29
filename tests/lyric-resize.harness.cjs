@@ -23,7 +23,7 @@ const delay=ms=>new Promise(r=>setTimeout(r,ms));
    await settings({width,height,hover:true});s=await inspect();if(width===360&&height===240)assert.ok(s.lineBuildCalls-prevBuilds<=8,'same-height width resize must not rebuild cached layouts (a warm-up batch may land when crossing into mini)');prevBuilds=s.lineBuildCalls;assert.equal(group(s,10).identity,identity);near(group(s,10).fontSize,21);near(group(s,11).fontSize,16);near(group(s,9).fontSize,16);near(s.groupGap,7);
    assert.ok(s.viewportTop>=32);assert.ok(s.viewportBottom<=s.controlYPx/(s.dpi/96)-14+.05,'lyrics stay above controls');
    if(height>130){assert.ok(fullRows(s).length>=4,'taller viewport must show more complete lyric rows');assert.ok(group(s,9).rendered,'past context is visible in taller window');}
-   else {assert.equal(fullRows(s).length,2);}
+   else {assert.equal(fullRows(s).length,s.layoutMini?2:1);}
    rows.push({width,height,fullRows:fullRows(s).length,mainFont:group(s,10).fontSize,previewFont:group(s,11).fontSize});await shot('area-'+width+'-'+height);
   }
   await settings({width:360,height:130,hover:false});await shot('area-minimum-again');assert.ok(fs.readFileSync(path.join(dir,'area-minimum.png')).equals(fs.readFileSync(path.join(dir,'area-minimum-again.png'))),'return to minimum restores identical pixels');

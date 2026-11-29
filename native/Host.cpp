@@ -343,7 +343,7 @@ class App {
  struct IconStrip {float left=0,step=24;};
  static IconStrip iconStrip(const D2D1_RECT_F&r){
   IconStrip s;s.left=std::max(r.left+6.f,r.right-174.f);
-  s.step=std::max(8.f,std::min(24.f,(r.right-s.left-6.f)/6.f));return s;
+  s.step=std::max(8.f,std::min(24.f,(r.right-s.left-6.f)/7.f));return s;
  }
  int iconCount()const{return slotLayout?7:6;}
  int iconActionOf(int index)const{return slotLayout?index:index+1;}
@@ -860,7 +860,7 @@ class App {
   if(geometryPixels.cx==rect.right&&geometryPixels.cy==rect.bottom&&geometryDpi==dpi)return false;
   geometryPixels={rect.right,rect.bottom};geometryDpi=dpi;flight=LyricFlight();recordNormalBounds();
   width=std::max(1.f,float(rect.right)/scale());height=std::max(1.f,float(rect.bottom)/scale());
-  miniMode=width<=400.f||height<=170.f;
+  miniMode=width<=400.f&&height<=170.f;
   if(miniMode){
    clearModulePress();slotSwap.a=slotSwap.b=-1;layoutPanel=false;panelOpening=false;KillTimer(hwnd,SecondaryAnimTimer);splitterDrag=0;splitterHover=0;slotLayout=false;
    auto art=coverGeometry(rect.right,rect.bottom,scale());artSize=art.side;artRadius=art.radius;
