@@ -248,6 +248,8 @@ class App {
  static constexpr float DragThreshold=6.f;static constexpr UINT LongPressMs=380;
  int slotModule[3]={ModuleCover,ModuleTitle,ModuleLyrics};
  float leftRatio=.28f,topHeight=20.f,titleFontSize=12.f;
+ // 0 = classic (left column + right top/bottom), 1 = stacked (left top/bottom + right).
+ int slotMode=0;
  bool miniMode=false,slotLayout=false,layoutPanel=false;
  int splitterDrag=0,splitterHover=0;
  D2D1_RECT_F slotRects[3]{};
@@ -302,16 +304,30 @@ class App {
  int slotOfModule(int module)const{for(int i=0;i<3;i++)if(slotModule[i]==module)return i;return -1;}
  static float alignFactor(int align){return align==1?.5f:align==2?1.f:0.f;}
  float alignmentOffset(float available,float content,int align)const{return std::max(0.f,available-content)*alignFactor(align);}
- // The automatic direction keeps the historical behaviour: a title in the
- // narrow left column flows vertically, anywhere else horizontally.
- bool titleVerticalActive()const{int slot=slotLayout?slotOfModule(ModuleTitle):-1;return slot>=0&&(titleOrientation==2||(titleOrientation==0&&slot==0));}
+ // A tall, narrow slot stacks the icons vertically; wide or short slots use a
+ // horizontal strip along their right edge.
+ static bool portraitSlot(const D2D1_RECT_F&r){float h=r.bottom-r.top,w=r.right-r.left;return h>=100.f&&h>w;}
+ bool titleIconsVertical()const{
+  if(!slotLayout)return false;int slot=slotOfModule(ModuleTitle);if(slot<0)return false;
+  if(slotMode==0)return slot==0;
+  return portraitSlot(slotRects[slot]);
+ }
+ // "Automatic" flows the title vertically in the narrow left column (classic)
+ // or in a portrait slot (stacked). An explicit choice always wins.
+ bool titleVerticalActive()const{
+  if(!slotLayout)return false;int slot=slotOfModule(ModuleTitle);if(slot<0)return false;
+  if(titleOrientation==1)return false;if(titleOrientation==2)return true;
+  if(slotMode==0)return slot==0;
+  return portraitSlot(slotRects[slot]);
+ }
  // Width a horizontal title may use. The compact variant reserves room for the
  // hover icons, the wide one is used while the icons are hidden.
  float titleAvailable(bool wide)const{
   if(!slotLayout)return std::max(20.f,width-textX-(wide?24.f:157.f));
   int slot=slotOfModule(ModuleTitle);if(slot<0)return std::max(20.f,width-textX);
   const auto&r=slotRects[slot];float base=std::max(20.f,r.right-r.left);
-  return slot==0?base:std::max(20.f,base-(wide?24.f:182.f));
+  if(titleIconsVertical())return base;
+  return std::max(20.f,base-(wide?24.f:182.f));
  }
  float lyricRight()const{return slotLayout?lyricsRight:width-12;}
  float lyricWidth()const{return std::max(1.f,lyricRight()-textX);}
@@ -322,6 +338,13 @@ class App {
   return scaled<available?(available-scaled)/zoom*alignFactor(alignLyrics):0.f;
  }
  float verticalIconStep(const D2D1_RECT_F&r)const{return std::max(12.f,std::min(24.f,(r.bottom-r.top)*.55f/7));}
+ // Horizontal icon strip anchored to the slot's right edge; narrow slots
+ // compress the step so all icons stay inside.
+ struct IconStrip {float left=0,step=24;};
+ static IconStrip iconStrip(const D2D1_RECT_F&r){
+  IconStrip s;s.left=std::max(r.left+6.f,r.right-174.f);
+  s.step=std::max(8.f,std::min(24.f,(r.right-s.left-6.f)/6.f));return s;
+ }
  int iconCount()const{return slotLayout?7:6;}
  int iconActionOf(int index)const{return slotLayout?index:index+1;}
  float lyricAnchor()const{return (slotLayout?lyricsCenterY:height/2)+4-(mainRowHeight*(1+contextFontSize/currentFontSize)+11)/2;}
@@ -852,17 +875,30 @@ class App {
  }
  void applySlotLayout(){
   const float availW=std::max(1.f,width-SlotMargin*2),availH=std::max(1.f,height-SlotMargin-SlotBottom);
-  const float minLeft=slotModule[0]==ModuleCover?110.f:96.f,maxLeft=std::max(minLeft,availW-SlotGap-110.f);
-  const float leftW=float(clamp(leftRatio*availW,minLeft,maxLeft));
-  // The top strip keeps the historical 20-DIP title bar by default; when a
-  // picture or lyrics live there it must grow to a usable height.
-  const float minTop=slotModule[1]==ModuleTitle?18.f:72.f;
-  const float maxTop=std::max(minTop,availH-SlotGapY-60.f);
-  const float topH=float(clamp(topHeight,minTop,maxTop));
-  const float rightX=SlotMargin+leftW+SlotGap;
-  slotRects[0]=D2D1::RectF(SlotMargin,SlotMargin,SlotMargin+leftW,height-SlotBottom);
-  slotRects[1]=D2D1::RectF(rightX,SlotMargin,width-SlotMargin,SlotMargin+topH);
-  slotRects[2]=D2D1::RectF(rightX,SlotMargin+topH+SlotGapY,width-SlotMargin,height-SlotBottom);
+  float leftW=0,rightX=0,topH=0;
+  if(slotMode==0){
+   // Classic: one full-height left column, the right side split into two rows.
+   const float minLeft=slotModule[0]==ModuleCover?110.f:96.f,maxLeft=std::max(minLeft,availW-SlotGap-110.f);
+   leftW=float(clamp(leftRatio*availW,minLeft,maxLeft));
+   const float minTop=slotModule[1]==ModuleTitle?18.f:72.f;
+   const float maxTop=std::max(minTop,availH-SlotGapY-60.f);
+   topH=float(clamp(topHeight,minTop,maxTop));
+   rightX=SlotMargin+leftW+SlotGap;
+   slotRects[0]=D2D1::RectF(SlotMargin,SlotMargin,SlotMargin+leftW,height-SlotBottom);
+   slotRects[1]=D2D1::RectF(rightX,SlotMargin,width-SlotMargin,SlotMargin+topH);
+   slotRects[2]=D2D1::RectF(rightX,SlotMargin+topH+SlotGapY,width-SlotMargin,height-SlotBottom);
+  }else{
+   // Stacked: the left column is split into 左上/左下, the right spans full height.
+   const float minLeft=96.f,maxLeft=std::max(minLeft,availW-SlotGap-(slotModule[2]==ModuleCover?110.f:96.f));
+   leftW=float(clamp(leftRatio*availW,minLeft,maxLeft));
+   const float minTop=slotModule[0]==ModuleTitle?18.f:72.f;
+   const float maxTop=std::max(minTop,availH-SlotGapY-60.f);
+   topH=float(clamp(topHeight,minTop,maxTop));
+   rightX=SlotMargin+leftW+SlotGap;
+   slotRects[0]=D2D1::RectF(SlotMargin,SlotMargin,rightX-SlotGap,SlotMargin+topH);
+   slotRects[1]=D2D1::RectF(SlotMargin,SlotMargin+topH+SlotGapY,rightX-SlotGap,height-SlotBottom);
+   slotRects[2]=D2D1::RectF(rightX,SlotMargin,width-SlotMargin,height-SlotBottom);
+  }
   const int lyricSlot=slotOfModule(ModuleLyrics);
   textX=slotRects[lyricSlot].left;lyricsRight=slotRects[lyricSlot].right;
   lyricsCenterY=(slotRects[lyricSlot].top+slotRects[lyricSlot].bottom)*.5f;
@@ -1088,13 +1124,14 @@ class App {
    text(g,m,textX+alignmentOffset(titleAvailable(wide),m.width,alignTitle),12,color);
   }else{
    int slot=slotOfModule(ModuleTitle);const auto&r=slotRects[slot];
-   // The left column keeps its vertical icon stack, so a title there must stay
-   // above it; other slots reserve the icon strip horizontally instead.
-   float iconsTop=slot==0?r.bottom-8-verticalIconStep(r)*7:r.bottom;
+   // A stacked icon column occupies the slot's bottom, so the title must stay
+   // above it; wide slots reserve the icon strip horizontally instead.
+   bool vIcons=titleIconsVertical();
+   float iconsTop=vIcons?r.bottom-8-verticalIconStep(r)*7:r.bottom;
+   float bottom=std::max(r.top+2.f,(vIcons?iconsTop:r.bottom)-2);
    if(titleVerticalActive()){
     if(metaVertical.value){
      float x=r.left+1+alignmentOffset(r.right-r.left-2,metaVertical.width,alignTitle);
-     float bottom=std::max(r.top+2.f,iconsTop-4);
      if(bottom>r.top+2.f){
       t->PushAxisAlignedClip(D2D1::RectF(r.left+1,r.top+2,r.right-1,bottom),D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
       text(g,metaVertical,x,r.top+4,color);
@@ -1104,8 +1141,7 @@ class App {
    }else{
     bool wide=(!hover||through)&&metaWide.value;const Layout&m=wide?metaWide:metaLayout;
     float x=r.left+alignmentOffset(titleAvailable(wide),m.width,alignTitle);
-    float y=slot==0?r.top+4:r.top+(r.bottom-r.top-m.height)*.5f;
-    float bottom=std::max(r.top+2.f,(slot==0?iconsTop:r.bottom)-2);
+    float y=slotMode==0&&slot!=0?r.top+(r.bottom-r.top-m.height)*.5f:r.top+4.f;
     if(bottom>r.top+2.f){
      t->PushAxisAlignedClip(D2D1::RectF(r.left+1,r.top+1,r.right-1,bottom),D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
      text(g,m,x,y,color);
@@ -1122,23 +1158,23 @@ class App {
    return -1;
   }
   int slot=slotOfModule(ModuleTitle);const auto&r=slotRects[slot];
-  if(slot==0){
+  if(titleIconsVertical()){
    float step=verticalIconStep(r),top=r.bottom-8-step*7,cx=(r.left+r.right)*.5f;
    if(std::abs(x-cx)<=10&&y>=top&&y<=r.bottom){int i=int((y-top)/step);return i>=0&&i<7?i:-1;}
   }else{
-   float zoneLeft=r.right-174;
-   if(y>=r.top&&y<=r.bottom&&x>=zoneLeft&&x<=r.right){int i=int((x-zoneLeft)/24);return i>=0&&i<7?i:-1;}
+   auto strip=iconStrip(r);float cy=r.top+(r.bottom-r.top)*.5f;
+   if(std::abs(y-cy)<=12&&x>=strip.left&&x<=strip.left+strip.step*7){int i=int((x-strip.left)/strip.step);return i>=0&&i<7?i:-1;}
   }
   return -1;
  }
  void drawIcons(Graphics&g){
   auto*t=g.target;int count=iconCount();
-  float step=24.f,cx=0.f,cy=0.f;bool vertical=slotLayout&&slotModule[0]==ModuleTitle;
+  float step=24.f,cx=0.f,cy=0.f;bool vertical=titleIconsVertical();
   if(!slotLayout){cx=width-138;cy=20;}
   else{
    int slot=slotOfModule(ModuleTitle);const auto&r=slotRects[slot];
    if(vertical){step=verticalIconStep(r);cx=(r.left+r.right)*.5f;cy=r.bottom-8-step*7+step*.5f;}
-   else{cx=r.right-162;cy=r.top+(r.bottom-r.top)*.5f;}
+   else{auto strip=iconStrip(r);step=strip.step;cx=strip.left+step*.5f;cy=r.top+(r.bottom-r.top)*.5f;}
   }
   for(int i=0;i<count;i++){
    float x=vertical?cx:cx+step*i,y=vertical?cy+step*i:cy;
@@ -1185,16 +1221,19 @@ class App {
   int active=splitterDrag?splitterDrag:splitterHover;
   if(!slotLayout||layoutPanel||through||!active)return;
   auto*t=g.target;g.brush->SetColor(D2D1::ColorF(1,1,1,splitterDrag?.5f:.42f));
-  if(active==1){float vx=slotRects[0].right+SlotGap*.5f;t->DrawLine(D2D1::Point2F(vx,slotRects[0].top),D2D1::Point2F(vx,slotRects[0].bottom),g.brush.get(),1);}
-  else{float hy=slotRects[1].bottom+SlotGapY*.5f;t->DrawLine(D2D1::Point2F(slotRects[1].left,hy),D2D1::Point2F(slotRects[1].right,hy),g.brush.get(),1);}
+  if(active==1){float vx=slotMode==0?slotRects[0].right+SlotGap*.5f:slotRects[2].left-SlotGap*.5f;t->DrawLine(D2D1::Point2F(vx,SlotMargin),D2D1::Point2F(vx,height-SlotBottom),g.brush.get(),1);}
+  else{float hy=slotMode==0?slotRects[1].bottom+SlotGapY*.5f:slotRects[1].top-SlotGapY*.5f;float l=slotMode==0?slotRects[1].left:slotRects[0].left,r=slotMode==0?slotRects[1].right:slotRects[0].right;t->DrawLine(D2D1::Point2F(l,hy),D2D1::Point2F(r,hy),g.brush.get(),1);}
  }
  int splitterAt(float x,float y)const{
   if(!slotLayout||miniMode||layoutPanel)return 0;
-  if(std::abs(x-(slotRects[0].right+SlotGap*.5f))<=4&&y>=slotRects[0].top&&y<=slotRects[0].bottom)return 1;
-  if(std::abs(y-(slotRects[1].bottom+SlotGapY*.5f))<=3&&x>=slotRects[1].left&&x<=slotRects[1].right)return 2;
+  float vx=slotMode==0?slotRects[0].right+SlotGap*.5f:slotRects[2].left-SlotGap*.5f;
+  if(std::abs(x-vx)<=4&&y>=SlotMargin&&y<=height-SlotBottom)return 1;
+  float hy=slotMode==0?slotRects[1].bottom+SlotGapY*.5f:slotRects[1].top-SlotGapY*.5f;
+  float l=slotMode==0?slotRects[1].left:slotRects[0].left,r=slotMode==0?slotRects[1].right:slotRects[0].right;
+  if(std::abs(y-hy)<=3&&x>=l&&x<=r)return 2;
   return 0;
  }
- struct LayoutPanelGeometry {D2D1_RECT_F card,close,tab[2],chips[3][3],fontMinus[2],fontPlus[2],align[4][3];};
+ struct LayoutPanelGeometry {D2D1_RECT_F card,close,tab[2],style[2],chips[3][3],fontMinus[2],fontPlus[2],align[4][3];};
  LayoutPanelGeometry panelGeometry()const{
   LayoutPanelGeometry p{};
   float w=std::min(width-20.f,380.f),h=std::min(height-12.f,154.f);
@@ -1202,6 +1241,10 @@ class App {
   p.card=D2D1::RectF(x,y,x+w,y+h);p.close=D2D1::RectF(x+w-26,y+7,x+w-8,y+25);
   // Two tabs replace the former heading: layout (slots/fonts) and alignment.
   p.tab[0]=D2D1::RectF(x+10,y+6,x+58,y+28);p.tab[1]=D2D1::RectF(x+62,y+6,x+110,y+28);
+  // Slot-style switch sits in the header, right before the close icon.
+  float styleW=42.f,styleGap=4.f,styleRight=x+w-34.f;
+  p.style[1]=D2D1::RectF(styleRight-styleW,y+6,styleRight,y+28);
+  p.style[0]=D2D1::RectF(p.style[1].left-styleGap-styleW,y+6,p.style[1].left-styleGap,y+28);
   float contentTop=y+42.f;
   float rowH=std::min(36.f,(h-46.f)/3.f),left=x+12.f,labelW=42.f,gap=6.f;
   float colRight=x+w-12.f,leftW=(colRight-142.f-8.f)-left;
@@ -1228,6 +1271,11 @@ class App {
  bool panelTabAt(float x,float y,int&tab)const{
   auto p=panelGeometry();
   for(int i=0;i<2;i++){const auto&r=p.tab[i];if(x>=r.left&&x<=r.right&&y>=r.top&&y<=r.bottom){tab=i;return true;}}
+  return false;
+ }
+ bool panelStyleAt(float x,float y,int&mode)const{
+  auto p=panelGeometry();
+  for(int i=0;i<2;i++){const auto&r=p.style[i];if(x>=r.left&&x<=r.right&&y>=r.top&&y<=r.bottom){mode=i;return true;}}
   return false;
  }
  bool panelChipAt(float x,float y,int&slot,int&module)const{
@@ -1281,11 +1329,14 @@ class App {
    text(g,chip,r.left+(r.right-r.left-chip.width)*.5f,r.top+(r.bottom-r.top-chip.height)*.5f,active?D2D1::ColorF(1,1,1):D2D1::ColorF(.80f,.83f,.90f),active?1.f:.85f);
   };
   if(panelTab==0){
+   // Slot-style switch: classic (左/右上/右下) or stacked (左上/左下/右侧).
+   const wchar_t* styles[2]={L"经典",L"左上下"};
+   for(int i=0;i<2;i++)drawChip(p.style[i],styles[i],slotMode==i,6);
    g.brush->SetColor(D2D1::ColorF(1,1,1,.08f));
    float div=p.fontMinus[0].left-54.f;
    t->DrawLine(D2D1::Point2F(div,p.card.top+40),D2D1::Point2F(div,p.card.bottom-10),g.brush.get(),1);
    for(int s=0;s<3;s++){
-    Layout label=layout(s==0?L"左槽":s==1?L"右上":L"右下",format);
+    Layout label=layout(s==0?(slotMode==0?L"左":L"左上"):s==1?(slotMode==0?L"右上":L"左下"):(slotMode==0?L"右下":L"右侧"),format);
     text(g,label,p.card.left+12,p.chips[s][0].top+(p.chips[s][0].bottom-p.chips[s][0].top-label.height)*.5f,D2D1::ColorF(.72f,.75f,.84f),.9f);
     for(int c=0;c<3;c++){
      int module=c==0?ModuleCover:c==1?ModuleLyrics:ModuleTitle;
@@ -1627,7 +1678,7 @@ class App {
   j["Slots"]=slots;j["Left"]=double(leftRatio);j["Top"]=double(topHeight);
   Json align;align.kind=Json::Array;
   align.array.push_back(Json(alignCover));align.array.push_back(Json(alignTitle));align.array.push_back(Json(alignLyrics));
-  j["Align"]=align;j["TitleOrientation"]=titleOrientation;return j;
+  j["Align"]=align;j["TitleOrientation"]=titleOrientation;j["SlotMode"]=slotMode;return j;
  }
  void readLayout(const Json&j){
   if(j.kind!=Json::Object)return;
@@ -1644,11 +1695,17 @@ class App {
    alignCover=int(clamp(a.array[0].n(1),0,2));alignTitle=int(clamp(a.array[1].n(0),0,2));alignLyrics=int(clamp(a.array[2].n(0),0,2));
   }
   if(j["TitleOrientation"].kind==Json::Number)titleOrientation=int(clamp(j["TitleOrientation"].n(),0,2));
+  if(j["SlotMode"].kind==Json::Number)slotMode=int(clamp(j["SlotMode"].n(),0,1));
  }
  void toggleLayoutPanel(){if(miniMode)return;layoutPanel=!layoutPanel;splitterHover=0;if(layoutPanel){closePlaylist();panelOpenAt=nowMs();panelOpening=true;SetTimer(hwnd,SecondaryAnimTimer,8,nullptr);}else{panelOpening=false;KillTimer(hwnd,SecondaryAnimTimer);}update();}
  void assignSlot(int slot,int module){
   if(miniMode)return;int from=slotOfModule(module);if(from<0||from==slot)return;
   int displaced=slotModule[slot];slotModule[slot]=slotModule[from];slotModule[from]=displaced;
+  if(slotLayout)applySlotLayout();
+  rebuildMeta();layoutDirty=true;save();update();
+ }
+ void setSlotMode(int mode){
+  if(slotMode==mode)return;slotMode=mode;
   if(slotLayout)applySlotLayout();
   rebuildMeta();layoutDirty=true;save();update();
  }
@@ -1712,8 +1769,8 @@ class App {
      POINT pt{};GetCursorPos(&pt);ScreenToClient(hwnd,&pt);float x=pt.x/scale(),y=pt.y/scale();LPCWSTR id=IDC_ARROW;
      int split=splitterAt(x,y);
      if(layoutPanel){
-      int slot=0,module=0,fi=0,delta=0,tab=-1,item=0,index=0;
-      id=(panelTabAt(x,y,tab)||panelCloseAt(x,y)||(panelTab==0?(panelChipAt(x,y,slot,module)||panelFontAt(x,y,fi,delta)):panelAlignAt(x,y,item,index)))?IDC_HAND:IDC_ARROW;
+      int slot=0,module=0,fi=0,delta=0,tab=-1,item=0,index=0,mode=0;
+      id=(panelTabAt(x,y,tab)||panelCloseAt(x,y)||(panelTab==0?(panelStyleAt(x,y,mode)||panelChipAt(x,y,slot,module)||panelFontAt(x,y,fi,delta)):panelAlignAt(x,y,item,index)))?IDC_HAND:IDC_ARROW;
      }
      else if(split==1)id=IDC_SIZEWE;
      else if(split==2)id=IDC_SIZENS;
@@ -1734,10 +1791,11 @@ class App {
    case WM_MOUSELEAVE:if(!dragProgress&&!resizing&&!splitterDrag){hover=false;splitterHover=0;update();}return 0;
    case WM_LBUTTONDOWN:{if(through)return 0;float x=GET_X_LPARAM(lp)/scale(),y=GET_Y_LPARAM(lp)/scale();
     if(layoutPanel){
-     int slot=0,module=0,fi=0,delta=0,tab=-1,item=0,index=0;
+     int slot=0,module=0,fi=0,delta=0,tab=-1,item=0,index=0,mode=0;
      if(panelCloseAt(x,y)){layoutPanel=false;update();return 0;}
      if(panelTabAt(x,y,tab)){panelTab=tab;update();return 0;}
      if(panelTab==0){
+      if(panelStyleAt(x,y,mode)){setSlotMode(mode);return 0;}
       if(panelChipAt(x,y,slot,module)){assignSlot(slot,module);return 0;}
       if(panelFontAt(x,y,fi,delta)){if(fi==0)setTitleFontSize(titleFontSize+delta);else setLyricFontSize(currentFontSize+delta);return 0;}
      }else if(panelAlignAt(x,y,item,index)){
