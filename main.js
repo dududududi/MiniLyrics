@@ -15,7 +15,8 @@ const MINILYRICS_VERSION="0.8.3";
     const lines = input.slice(0, 5000).filter(l => l && typeof l==='object').map(l => {
       const time = Math.max(0, finite(l.time ?? l.startTime ?? l.start));
       let text = wellFormed(l.originalLyric ?? l.lyric ?? l.text ?? l.content ?? '');
-      const words = (Array.isArray(l.dynamicLyric) ? l.dynamicLyric : []).slice(0, 500).filter(w => w && typeof w==='object').map(w => {
+      const wordSource = Array.isArray(l.dynamicLyric) ? l.dynamicLyric : (Array.isArray(l.words) ? l.words : []);
+      const words = wordSource.slice(0, 500).filter(w => w && typeof w==='object').map(w => {
         const t = finite(w.time);
         return {text: wellFormed(w.word ?? w.text ?? ''), time: options.wordTiming === 'relative' ? time + t : t,
           duration: Math.max(1, finite(w.duration, 1))};
@@ -108,7 +109,79 @@ const MINILYRICS_VERSION="0.8.3";
     }
     return parseLrc(text).map(line=>({time:line.time,text:line.text,translation:translated.get(Math.round(line.time/10))||''}));
   }
-  const api={finite, wellFormed, normalizeLines, metadata, createPlaybackState, parseLrc, mergeLyrics};
+  // NetEase word-level (YRC) lines: [start,duration](wordStart,wordDuration,0)word...
+  // Non-YRC lines (JSON credits mixed into the same payload) are ignored.
+  function parseYrc(text){
+    const out=[],seen=new Set(),head=/^\[(\d{1,10}),(\d{1,10})\]/;
+    for(const raw of String(text??'').split(/\r?\n/)){
+      let rest=raw.trim(),times=[],m;
+      while((m=head.exec(rest))){
+        times.push([+m[1],+m[2]]);
+        rest=rest.slice(m[0].length).trim();
+      }
+      if(!times.length)continue;
+      const words=[];let plain='';
+      const word=/\((\d{1,10}),(\d{1,10}),\d+\)([^()]*)/g;
+      let w;
+      while((w=word.exec(rest))){
+        const wordText=w[3];
+        if(!wordText)continue;
+        words.push({text:wordText,time:+w[1],duration:Math.max(1,+w[2])});
+        plain+=wordText;
+      }
+      if(!plain)plain=rest.replace(/\(\d+,\d+,\d+\)/g,'');
+      for(const [time,duration] of times){
+        const key=time+'|'+plain;
+        if(seen.has(key))continue;
+        seen.add(key);
+        out.push({time,duration:Math.max(0,duration),text:plain,words:words.map(word=>({...word}))});
+      }
+    }
+    return out.sort((a,b)=>a.time-b.time);
+  }
+  // Line duration is required by the row/interlude animation; derive it from
+  // the next timestamp when the provider only ships start times.
+  function fillDurations(lines){
+    for(let i=0;i<lines.length;i++){
+      if(lines[i].duration>0)continue;
+      const next=lines[i+1];
+      lines[i].duration=next?Math.max(0,next.time-lines[i].time):0;
+    }
+    return lines;
+  }
+  // NetEase ships instrumental tracks as production credits plus a
+  // "纯音乐，请欣赏" marker a few seconds in. Collapsing them to a single
+  // line at 0 prevents a bogus prelude-dot intro (and credit line flashing).
+  const creditTag=/^(作词|作曲|编曲|制作人|出品|监制|混音|母带|录音|和声|吉他|贝斯|鼓|键盘|弦乐|发行|词|曲|OP|SP)\s*[:：]/i;
+  const instrumentalTag=/纯音乐|请欣赏|instrumental/i;
+  function collapseInstrumental(lines){
+    const real=lines.filter(line=>line.text||line.translation||line.words.length);
+    if(!real.length||real.some(line=>line.words.length))return null;
+    const texted=real.filter(line=>line.text);
+    if(!texted.length||!texted.every(line=>creditTag.test(line.text)||instrumentalTag.test(line.text)))return null;
+    const marker=texted.find(line=>instrumentalTag.test(line.text));
+    return marker?[{time:0,duration:0,text:marker.text,translation:marker.translation||'',words:[]}]:[];
+  }
+  // Decode the NetEase lyric payload: prefer word-level yrc, then plain LRC.
+  function decodeLyrics(data){
+    if(!data||typeof data!=='object')return [];
+    const yrc=typeof data.yrc?.lyric==='string'?data.yrc.lyric:'';
+    const lrc=typeof data.lrc?.lyric==='string'?data.lrc.lyric:'';
+    const tlyric=typeof data.tlyric?.lyric==='string'?data.tlyric.lyric:'';
+    const ytlrc=typeof data.ytlrc?.lyric==='string'?data.ytlrc.lyric:'';
+    let lines=yrc?parseYrc(yrc):[];
+    if(!lines.length)lines=parseLrc(lrc).map(line=>({time:line.time,duration:0,text:line.text,words:[]}));
+    const translated=new Map();
+    for(const line of (ytlrc?parseYrc(ytlrc):[]))if(line.text)translated.set(Math.round(line.time/10),line.text);
+    if(!translated.size)for(const line of parseLrc(tlyric))if(line.text&&!translated.has(Math.round(line.time/10)))translated.set(Math.round(line.time/10),line.text);
+    const merged=lines.map(line=>({time:line.time,duration:line.duration,text:line.text,words:line.words,
+      translation:translated.get(Math.round(line.time/10))||''}));
+    const instrumental=collapseInstrumental(merged);
+    if(instrumental!==null)return instrumental;
+    fillDurations(merged);
+    return merged;
+  }
+  const api={finite, wellFormed, normalizeLines, metadata, createPlaybackState, parseLrc, mergeLyrics, parseYrc, fillDurations, decodeLyrics};
   if(typeof module!=='undefined') module.exports=api; else root.MiniLyricsCore=api;
 })(typeof window!=='undefined'?window:globalThis);
 
@@ -497,7 +570,8 @@ const MINILYRICS_VERSION="0.8.3";
 (() => {
   'use strict';
   window.__miniLyrics?.dispose();
-  const playerAdapter=window.MiniLyricsPlayer.createPlayerAdapter();
+  let enabled=true;try{enabled=plugin.getConfig?.('enabled',true)!==false;}catch{}
+  let playerAdapter=enabled?window.MiniLyricsPlayer.createPlayerAdapter():null;
   const C=window.MiniLyricsCore,listeners=[],rnpCache=new Map(),playback=C.createPlaybackState();
   const STALE_MS=4500,SEEK_TIMEOUT_MS=2500,SEEK_TOLERANCE_MS=1500;
   let socket=null,timer=null,stopped=false,session=0,busy=false;
@@ -506,7 +580,7 @@ const MINILYRICS_VERSION="0.8.3";
   let position=0,anchor=performance.now(),playing=false,clockValid=false,offset=0;
   let remoteLyrics={songId:'',at:-Infinity,pending:false};
   let sourcePosition=null,sourcePlaying=null,sourceKind=null,sourceAdvancedAt=0,hostState=null;
-  let lastMeta='',lastLyrics='',lyricMode='waiting',lyricRevision=0,lastRnp=null,lastAppliedRnp=null;
+  let lastMeta='',lastLyrics='',lyricMode='waiting',lyricRevision=0,lastRnp=null,lastAppliedRnp=null,lyricSource='';
   let pendingSeek=null,seekTimer=null,lastSeekId=0;
   let status='小窗未启动',statusView=null,lastRnpStyle='';
   const normalizeFontSize=value=>Number.isFinite(Number(value))&&value!==''?Math.max(14,Math.min(36,Math.round(Number(value)))):21;
@@ -571,9 +645,12 @@ const MINILYRICS_VERSION="0.8.3";
     if(!aliases().has(providerId(d))||!Array.isArray(d?.lyrics))return;
     const unsynced=!!d.unsynced||d.lyrics.some(l=>l&&l.unsynced===true);
     const normalized=C.normalizeLines(d.lyrics,{unsynced}),mode=normalized.length?(unsynced?'untimed':'timed'):'empty';
+    // A generic RNP "no lyrics" report must not wipe lyrics already fetched
+    // from NetEase; only a provider with real rows may replace them.
+    if(!normalized.length&&lyricSource==='remote')return;
     const signature=JSON.stringify({mode,lines:normalized});lastAppliedRnp=d;
     if(signature===lastLyrics)return;
-    lines=normalized;lyricMode=mode;lastLyrics=signature;
+    lines=normalized;lyricMode=mode;lyricSource='rnp';lastLyrics=signature;
     send({type:'lyrics',songId:song.id,revision:++lyricRevision,mode:lyricMode,lines});refreshStatus();
   }
   function recoverLyrics(update){
@@ -583,17 +660,25 @@ const MINILYRICS_VERSION="0.8.3";
     if(aliases().has(providerId(snapshot))){setLyrics(snapshot);return;}
     for(const [id,d]of [...rnpCache].reverse())if(aliases().has(id)){setLyrics(d);return;}
   }
-  // Fallback source: RNP only publishes lyrics while its page is mounted, so a
-  // tray/mini NetEase window can stay silent. Fetch the song's LRC directly.
+  // Primary source: fetch the song's lyrics straight from NetEase. RNP is an
+  // optional enhancer now, so a tray/mini client without it still gets lyrics.
+  // The v1 endpoint also ships word-level yrc when the song has one.
   async function fetchRemoteLyrics(ncmId){
-    const url='https://music.163.com/api/song/lyric?id='+encodeURIComponent(ncmId)+'&lv=-1&kv=-1&tv=-1&rv=-1';
-    let response=null;
-    try{if(typeof window.betterncm?.fetch==='function')response=await window.betterncm.fetch(url);}catch{}
-    if(!response)try{response=await fetch(url,{credentials:'include'});}catch{}
-    if(!response||!response.ok)return null;
-    let data=null;try{data=await response.json();}catch{return null;}
-    const list=C.mergeLyrics(data?.lrc?.lyric??'',data?.tlyric?.lyric??'');
-    return list.length?list:null;
+    const urls=[
+      'https://music.163.com/api/song/lyric/v1?id='+encodeURIComponent(ncmId)+'&cp=false&lv=0&kv=0&tv=0&rv=0&yv=0&ytv=0&yrv=0&lrclib=true',
+      'https://music.163.com/api/song/lyric?id='+encodeURIComponent(ncmId)+'&lv=-1&kv=-1&tv=-1&rv=-1'
+    ];
+    for(const url of urls){
+      let response=null;
+      try{if(typeof window.betterncm?.fetch==='function')response=await window.betterncm.fetch(url);}catch{}
+      if(!response)try{response=await fetch(url,{credentials:'include'});}catch{}
+      if(!response||!response.ok)continue;
+      let data=null;try{data=await response.json();}catch{continue;}
+      if(data?.nolyric||data?.uncollected)return 'empty';
+      const list=C.decodeLyrics(data);
+      if(list.length)return list.some(line=>line.text||line.translation||line.words.length)?list:'empty';
+    }
+    return null;
   }
   function maybeFetchLyrics(){
     if(!player||!song.id||!song.ncmId||lyricMode!=='waiting'||remoteLyrics.pending)return;
@@ -602,11 +687,15 @@ const MINILYRICS_VERSION="0.8.3";
     remoteLyrics={songId:id,at:now,pending:true};
     fetchRemoteLyrics(id).then(list=>{
       if(stopped||!list||String(song.ncmId)!==id||lyricMode!=='waiting')return;
+      if(list==='empty'){
+        lyricMode='empty';lyricSource='remote';lastLyrics='';
+        send({type:'lyrics',songId:song.id,revision:++lyricRevision,mode:'empty',lines:[]});refreshStatus();return;
+      }
       const normalized=C.normalizeLines(list);
       if(!normalized.length)return;
       const signature=JSON.stringify({mode:'timed',lines:normalized});
       if(signature===lastLyrics)return;
-      lines=normalized;lyricMode='timed';lastLyrics=signature;
+      lines=normalized;lyricMode='timed';lyricSource='remote';lastLyrics=signature;
       send({type:'lyrics',songId:song.id,revision:++lyricRevision,mode:lyricMode,lines});refreshStatus();
     }).catch(e=>console.debug('[MiniLyrics] 直连歌词获取失败',e)).finally(()=>{remoteLyrics.pending=false;});
   }
@@ -620,13 +709,17 @@ const MINILYRICS_VERSION="0.8.3";
   function syncSong(){
     let info;try{info=player?.getCurrentSong?.();}catch{return false;}
     const next=C.metadata(info);if(!next)return false;
-    if(next.id!==song.id){
+    const changed=next.id!==song.id;
+    if(changed){
       clearSeek();lastSeekId=0;playback.reset();
       position=0;anchor=performance.now();clockValid=false;
-      sourcePosition=null;sourcePlaying=null;sourceKind=null;lines=[];lastLyrics='';lyricMode='waiting';lastAppliedRnp=null;hostState=null;
+      sourcePosition=null;sourcePlaying=null;sourceKind=null;lines=[];lastLyrics='';lyricMode='waiting';lyricSource='';lastAppliedRnp=null;hostState=null;
     }
     song=next;const signature=JSON.stringify(song);
     if(signature!==lastMeta){lastMeta=signature;send({type:'track',...song});sendLiked();}
+    // Start the direct lyric request as soon as the song identity is known
+    // instead of waiting for the next polling tick.
+    if(changed)maybeFetchLyrics();
     return true;
   }
   function sendClock(seekState=''){
@@ -722,6 +815,7 @@ const MINILYRICS_VERSION="0.8.3";
     }
   }
   function attachPlayer(){
+    if(!enabled||!playerAdapter){player=null;status='插件已退出';return;}
     const candidate=(playerAdapter.ready?playerAdapter:null),api=typeof candidate?.getCurrentSong==='function'&&typeof candidate?.getTimeline==='function'?candidate:null;
     if(api===player){if(!api)status='等待 网易云播放器';return;}
     detachPlayer?.();detachPlayer=null;playback.reset();
@@ -739,7 +833,7 @@ const MINILYRICS_VERSION="0.8.3";
       if(!sample(undefined,e.detail)){playing=playback.current();sendClock(pendingSeek?'pending':'');}
     };
     const onControlError=e=>{const own=pendingSeek;if(player===api&&own&&e.detail?.requestId===own.id&&e.detail?.songId===own.songId)failSeek(own,e.detail.reason);};
-    const onVinyl=e=>{if(player===api)send({type:'nowplaying',open:!!e.detail?.open});};
+    const onVinyl=e=>{if(player===api)send({type:'nowplaying',open:!!e.detail?.open});ensureVinylButton();};
     const onLike=e=>{if(player===api)send({type:'liked',liked:!!e.detail?.liked});};
     const bindings=[['timelineUpdate',onTimeline],['songChange',onSong],['playStateChange',onPlaying],['controlError',onControlError],['vinylPageChange',onVinyl],['likeChange',onLike]];
     for(const [name,fn]of bindings)api.addEventListener?.(name,fn);
@@ -749,7 +843,7 @@ const MINILYRICS_VERSION="0.8.3";
   function tick(){
     if(stopped||socket?.readyState!==1)return;
     try{
-      attachPlayer();sample();sendRnpStyle();maybeFetchLyrics();
+      attachPlayer();sample();sendRnpStyle();maybeFetchLyrics();ensureVinylButton();
       if(playing&&clockValid&&!pendingSeek&&!playerTimelineFresh()){
         position=live();anchor=performance.now();clockValid=false;status='等待 网易云播放器 播放进度';sendClock();
       }
@@ -761,16 +855,14 @@ const MINILYRICS_VERSION="0.8.3";
     }
   }
   function resyncPage(){
-    if(stopped)return;
+    if(stopped||!enabled)return;
     if(windowSession&&socket?.readyState!==1){queueReconnect(windowSession,0);return;}
     try{attachPlayer();sample();}catch(e){console.debug('[MiniLyrics] 恢复同步失败',e);}
   }
   function refreshStatus(){
     if(!statusView||statusView.isConnected===false)return;
-    const state=playerAdapter.getDiagnostics?.()?.streamState,labels={'waiting-player':'播放器未就绪','waiting-subscription':'等待播放器初始化','subscription-lost':'播放同步已中断','waiting-progress':'等待实际播放进度','events-filtered':'收到进度但未接受','progress-stalled':'播放进度已中断','progress-live':'进度正常','progress-paused':'播放已暂停'};
-    const rnpMissing=lyricMode==='waiting'&&typeof loadedPlugins==='object'&&loadedPlugins&&Object.keys(loadedPlugins).length>0&&!loadedPlugins.RefinedNowPlayingNext&&!window.currentLyrics;
-    const lyricHint=rnpMissing?'（未检测到 RNPNext）':'';
-    const text=status+' · 进度：'+(labels[state]??(player?'网易云播放器':'等待 网易云播放器'))+' · '+Math.floor(live()/1000)+' 秒 · RNP 歌词 '+lines.length+' 行'+lyricHint+' · 小窗确认：'+(hostState?.lyricCount??'待回报');if(statusView.textContent!==text)statusView.textContent=text;
+    const state=playerAdapter?.getDiagnostics?.()?.streamState,labels={'waiting-player':'播放器未就绪','waiting-subscription':'等待播放器初始化','subscription-lost':'播放同步已中断','waiting-progress':'等待实际播放进度','events-filtered':'收到进度但未接受','progress-stalled':'播放进度已中断','progress-live':'进度正常','progress-paused':'播放已暂停'};
+    const text=status+' · 进度：'+(labels[state]??(player?'网易云播放器':'等待 网易云播放器'))+' · '+Math.floor(live()/1000)+' 秒 · 歌词 '+lines.length+' 行 · 小窗确认：'+(hostState?.lyricCount??'待回报');if(statusView.textContent!==text)statusView.textContent=text;
   }
   function connectSocket(port){
     const ws=new WebSocket(`ws://127.0.0.1:${port}/`);
@@ -835,28 +927,28 @@ const MINILYRICS_VERSION="0.8.3";
     if(song.id){
       send({type:'track',...song});
       sendLiked();
-      if(lastAppliedRnp)send({type:'lyrics',songId:song.id,revision:++lyricRevision,mode:lyricMode,lines});
+      if(lines.length)send({type:'lyrics',songId:song.id,revision:++lyricRevision,mode:lyricMode,lines});
       if(clockValid||offset!==0)sendClock();
     }
     sendFont();sendRnpStyle(true);sendBackground();
     status='已连接';tick();
   }
   function queueReconnect(own,delay=1000){
-    if(!ownsWindow(own)||own.connecting||socket?.readyState===1)return;
+    if(!enabled||!ownsWindow(own)||own.connecting||socket?.readyState===1)return;
     clearTimeout(reconnectTimer);
     reconnectTimer=setTimeout(async()=>{
-      reconnectTimer=null;if(!ownsWindow(own)||socket?.readyState===1)return;
+      reconnectTimer=null;if(!enabled||!ownsWindow(own)||socket?.readyState===1)return;
       own.connecting=true;let connected=false;
       try{
         const ws=await connectSocket(own.port);
-        if(!ownsWindow(own)){if(stopped)ws?.close();else retireWindow(own,ws);return;}
+        if(!enabled||!ownsWindow(own)){if(stopped||!enabled)ws?.close();else retireWindow(own,ws);return;}
         if(ws){bindSocket(ws,own);connected=socket===ws&&ws.readyState===1;}
       }catch(e){console.debug('[MiniLyrics] 等待小窗重新连接',e);}
       finally{own.connecting=false;if(ownsWindow(own)&&!connected)queueReconnect(own,2000);}
     },delay);
   }
   async function open(){
-    if(stopped||busy)return;
+    if(stopped||!enabled||busy)return;
     if(socket?.readyState===1){send({type:'show'});return;}
     if(windowSession){queueReconnect(windowSession,0);return;}
     busy=true;const ownSession=++session;
@@ -898,6 +990,47 @@ const MINILYRICS_VERSION="0.8.3";
     if(own&&!connected&&!own.connecting)retireWindow(own);
     status='小窗已关闭';refreshStatus();
   }
+  // Fully stop the plugin at runtime: close the native window, drop every
+  // player subscription and injected entry, and remember the disabled state so
+  // a page reload or NetEase restart does not bring it back on its own.
+  function shutdown(){
+    if(!enabled)return;
+    enabled=false;
+    try{plugin.setConfig?.('enabled',false);}catch(e){console.warn('[MiniLyrics] 保存停用状态失败',e);}
+    closeWindow();
+    try{playerAdapter?.dispose();}catch(e){console.warn('[MiniLyrics] 停止播放同步失败',e);}
+    playerAdapter=null;
+    try{document.querySelector('.rnp-window-tool-minilyrics')?.remove();}catch{}
+    try{document.getElementById('minilyrics-rnp-button-style')?.remove();}catch{}
+    removeVinylButton();try{document.getElementById(VINYL_BUTTON_STYLE_ID)?.remove();}catch{}
+    status='插件已退出';refreshStatus();
+  }
+  function enablePlugin(){
+    if(enabled)return;
+    enabled=true;
+    try{plugin.setConfig?.('enabled',true);}catch(e){console.warn('[MiniLyrics] 保存启用状态失败',e);}
+    playerAdapter=window.MiniLyricsPlayer.createPlayerAdapter();
+    status='小窗未启动';
+    try{attachPlayer();sample();}catch(e){console.debug('[MiniLyrics] 等待播放信息',e);}
+    ensureRnpButton();ensureVinylButton();refreshStatus();
+  }
+  // BetterNCM's own safe-mode switch: the framework reads this key on startup
+  // and skips loading every plugin. It persists in C:\betterncm\config.json.
+  const BNCM_DISABLED_KEY='cc.microblock.betterncm.cpp_side_inject_feature_disabled';
+  async function disableBetterNcm(){
+    try{
+      if(typeof betterncm?.app?.writeConfig!=='function')throw new Error('当前 BetterNCM 版本不支持此操作');
+      await betterncm.app.writeConfig(BNCM_DISABLED_KEY,'true');
+    }catch(e){
+      status='停用 BetterNCM 失败：'+String(e?.message??e);refreshStatus();return;
+    }
+    status='已写入停用标记，正在重启网易云…';refreshStatus();
+    try{
+      if(window.betterncm_native?.app?.restart){await window.betterncm_native.app.restart();return;}
+      if(typeof betterncm?.reload==='function'){betterncm.reload();return;}
+    }catch(e){console.warn('[MiniLyrics] 重启网易云失败',e);}
+    status='已写入停用标记，请手动重启网易云音乐生效';refreshStatus();
+  }
   const RNP_BUTTON_ICON='data:image/svg+xml,'+encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect x="2.8" y="4.8" width="14.4" height="10.4" rx="2.4" fill="none" stroke="#000" stroke-width="1.8"/><path d="M6 8.4h8M6 11.2h5" stroke="#000" stroke-width="1.8" stroke-linecap="round"/><rect x="13.6" y="13.6" width="7.6" height="5.6" rx="1.8" fill="#000"/></svg>');
   function ensureRnpButtonStyle(){
     if(document.getElementById('minilyrics-rnp-button-style'))return;
@@ -918,8 +1051,45 @@ const MINILYRICS_VERSION="0.8.3";
     }catch(e){console.debug('[MiniLyrics] 关闭 RNP 播放页失败',e);}
     return false;
   }
+  // NetEase's own song page has no RNP toolbar, so add a small floating entry
+  // that only exists while that page is open (and RNP's page is not).
+  const VINYL_BUTTON_STYLE_ID='minilyrics-vinyl-button-style';
+  let vinylButton=null;
+  function ensureVinylButtonStyle(){
+    if(document.getElementById(VINYL_BUTTON_STYLE_ID))return;
+    const style=document.createElement('style');style.id=VINYL_BUTTON_STYLE_ID;
+    style.textContent='.minilyrics-vinyl-button{position:fixed;right:20px;bottom:78px;z-index:2147483000;display:flex;align-items:center;gap:7px;'+
+      'height:34px;padding:0 14px 0 12px;border-radius:17px;border:1px solid rgba(255,255,255,.18);background:rgba(0,0,0,.38);'+
+      'color:#fff;font-size:13px;line-height:1;cursor:pointer;backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);'+
+      'box-shadow:0 4px 16px rgba(0,0,0,.24);transition:background .18s ease,transform .18s ease}'+
+      '.minilyrics-vinyl-button:hover{background:rgba(0,0,0,.58);transform:translateY(-1px)}'+
+      '.minilyrics-vinyl-button:active{transform:translateY(0)}'+
+      '.minilyrics-vinyl-button::before{content:"";width:16px;height:16px;background:currentColor;'+
+      '-webkit-mask-image:url("'+RNP_BUTTON_ICON+'");-webkit-mask-repeat:no-repeat;-webkit-mask-position:center;-webkit-mask-size:contain;'+
+      'mask-image:url("'+RNP_BUTTON_ICON+'");mask-repeat:no-repeat;mask-position:center;mask-size:contain}';
+    document.head?.append(style);
+  }
+  function removeVinylButton(){
+    try{vinylButton?.remove();}catch{}
+    vinylButton=null;
+  }
+  function ensureVinylButton(){
+    if(stopped||!enabled){removeVinylButton();return;}
+    try{
+      const rnpOpen=!!document.body?.classList?.contains('rnp-lyric-page-open');
+      if(rnpOpen||!playerAdapter?.isVinylPageOpen?.()){removeVinylButton();return;}
+      ensureVinylButtonStyle();
+      if(vinylButton&&document.body?.contains(vinylButton))return;
+      vinylButton?.remove();
+      const button=document.createElement('button');
+      button.type='button';button.className='minilyrics-vinyl-button';button.title='打开 MiniLyrics 小窗';
+      button.setAttribute('aria-label','打开 MiniLyrics 小窗');button.textContent='小窗';
+      button.addEventListener('click',event=>{event.preventDefault();event.stopPropagation();open();});
+      document.body?.append(button);vinylButton=button;
+    }catch(e){console.debug('[MiniLyrics] 注入原版歌曲页按钮失败',e);}
+  }
   function ensureRnpButton(){
-    if(stopped)return;
+    if(stopped||!enabled)return;
     try{
       if(!document.body?.classList?.contains('rnp-lyric-page-open'))return;
       const tools=document.querySelector('#rnp-view .rnp-window-tools');
@@ -951,14 +1121,15 @@ const MINILYRICS_VERSION="0.8.3";
     clearTimeout(playlistRetry);playlistRetry=null;
     const previous=socket;socket=null;releaseConnection();previous?.close();
     for(const [target,name,fn]of listeners)target.removeEventListener?.(name,fn);
-    playerAdapter.dispose();
+    playerAdapter?.dispose();playerAdapter=null;
   }
-  listen(document,'lyrics-updated',e=>{if(stopped)return;const update=e.detail??window.currentLyrics;cacheRnp(update);attachPlayer();sample(update);});
+  listen(document,'lyrics-updated',e=>{if(stopped||!enabled)return;const update=e.detail??window.currentLyrics;cacheRnp(update);attachPlayer();sample(update);});
   // RNP persists this setting before dispatching the event. Share the reader
   // and signature with periodic recovery so the same style is sent only once.
-  listen(document,'rnp-lyric-stagger',()=>sendRnpStyle());
-  listen(document,'rnp-global-offset',e=>{offset=C.finite(e.detail);sendClock();});
+  listen(document,'rnp-lyric-stagger',()=>{if(enabled)sendRnpStyle();});
+  listen(document,'rnp-global-offset',e=>{if(!enabled)return;offset=C.finite(e.detail);sendClock();});
   plugin.onLoad(()=>{
+    if(!enabled){status='插件已退出';return;}
     try{offset=C.finite(window.localStorage?.getItem('refined-now-playing-lyric-offset'));}catch{}
     try{attachPlayer();sample();}catch(e){console.debug('[MiniLyrics] 等待播放信息',e);}
     try{
@@ -967,7 +1138,7 @@ const MINILYRICS_VERSION="0.8.3";
         windowSession={port:saved.port,token:saved.token,session:++session,connecting:false};queueReconnect(windowSession,0);
       }
     }catch{}
-    ensureRnpButton();
+    ensureRnpButton();ensureVinylButton();
   });
   plugin.onConfig(()=>{
     const el=document.createElement('div');el.style.cssText='padding:24px;line-height:1.8;max-width:700px';
@@ -975,6 +1146,16 @@ const MINILYRICS_VERSION="0.8.3";
     const requireSocket=fn=>()=>{if(socket?.readyState===1)fn();else{status='小窗未连接，请先打开小窗';refreshStatus();}};
     for(const [text,fn]of [['打开 / 找回小窗',open],['退出鼠标穿透',requireSocket(()=>send({type:'unlock'}))],['重置位置和尺寸',requireSocket(()=>send({type:'reset'}))],['关闭小窗',closeWindow]]){
       const b=document.createElement('button');b.textContent=text;b.style.cssText='padding:8px 14px;margin:0 8px 12px 0';b.onclick=fn;el.append(b);}
+    const powerHeading=document.createElement('h3');powerHeading.textContent='程序开关';el.append(powerHeading);
+    const powerRow=document.createElement('div');
+    const exitButton=document.createElement('button');exitButton.type='button';exitButton.textContent='退出程序';exitButton.style.cssText='padding:8px 14px;margin:0 8px 12px 0';
+    const startButton=document.createElement('button');startButton.type='button';startButton.textContent='重新启用';startButton.style.cssText='padding:8px 14px;margin:0 8px 12px 0';
+    const syncPower=()=>{exitButton.disabled=!enabled;startButton.disabled=enabled;};
+    exitButton.onclick=()=>{shutdown();syncPower();};
+    startButton.onclick=()=>{enablePlugin();syncPower();};
+    powerRow.append(exitButton,startButton);el.append(powerRow);
+    const powerTip=document.createElement('p');powerTip.textContent='退出后立即关闭小窗、停止歌词同步并移除界面按钮，停用状态会被记住（重启网易云也不会自动启动）；点击“重新启用”即可恢复。';el.append(powerTip);
+    syncPower();
     const p=document.createElement('p');p.textContent='拖动封面移动，右下角缩放；滚轮回看歌词，点击歌词跳转。右键小窗可调整翻译、置顶和帧率。';el.append(p);
     const fontHeading=document.createElement('h3');fontHeading.textContent='歌词字体';el.append(fontHeading);
     const fontRow=document.createElement('label');fontRow.style.cssText='display:block;margin:10px 0';fontRow.textContent='字号（14–36）';
@@ -993,6 +1174,10 @@ const MINILYRICS_VERSION="0.8.3";
     animated.onchange=()=>{changeBackground({animated:animated.checked});refreshControls();};
     speed.onchange=()=>changeBackground({speed:Number(speed.value)});rate.onchange=()=>changeBackground({fps:Number(rate.value)});
     addRow('背景样式',mode);addRow('动态流动',animated);addRow('流动速度',speed);addRow('背景帧率',rate);refreshControls();
+    const bncmHeading=document.createElement('h3');bncmHeading.textContent='BetterNCM 全局开关';el.append(bncmHeading);
+    const bncmButton=document.createElement('button');bncmButton.type='button';bncmButton.textContent='停用 BetterNCM（需重启）';bncmButton.style.cssText='padding:8px 14px;margin:0 8px 12px 0';
+    bncmButton.onclick=disableBetterNcm;el.append(bncmButton);
+    const bncmTip=document.createElement('p');bncmTip.textContent='停用标记会写入 C:\\betterncm\\config.json，重启网易云后进入安全模式，所有 BetterNCM 插件停止加载；想恢复时点击网易云右上角设置图标右侧的 BetterNCM 图标，在安全模式页面选择“退出安全模式”并重启即可。';el.append(bncmTip);
     const links=document.createElement('p');
     for(const [label,url]of [['源码与许可证','https://github.com/shoebillback/MiniLyrics'],['反馈问题','https://github.com/shoebillback/MiniLyrics/issues']]){
       const link=document.createElement('a');link.textContent=label;link.href=url;link.style.cssText='margin-right:18px';
@@ -1003,13 +1188,13 @@ const MINILYRICS_VERSION="0.8.3";
   });
   window.__miniLyrics={open,dispose,getStatus:()=>status,getDiagnostics:()=>({version:MINILYRICS_VERSION,status,songId:song.id,ncmId:song.ncmId,
     progressSource:player?'网易云播放器':'未同步',positionMs:live(),playing,valid:clockValid,lyricCount:lines.length,
-    lyricMode,lyricSource:lyricMode==='waiting'?'等待 RNP':lyricMode==='empty'?'RNP 暂无歌词':'RNP 歌词',lyricRevision,rnpSongId:providerId(window.currentLyrics),
-    host:hostState,playerVersion:player?.version??null,playerFresh:playerTimelineFresh(),playerDiagnostics:playerAdapter.getDiagnostics?.()??null,
+    lyricMode,lyricSource:lyricMode==='waiting'?'等待歌词':lyricMode==='empty'?'暂无歌词':lyricSource==='remote'?'网易云歌词':'RNP 歌词',lyricRevision,rnpSongId:providerId(window.currentLyrics),
+    host:hostState,playerVersion:player?.version??null,playerFresh:playerTimelineFresh(),playerDiagnostics:playerAdapter?.getDiagnostics?.()??null,
     seekPending:!!pendingSeek,seekRequest:lastSeekId,playbackState:playback.snapshot(),fontSize,background:{...background}})};
-  listen(window,'rnp-lyric-page-opened',()=>{ensureRnpButton();resyncPage();});
-  listen(window,'rnp-lyric-page-closed',resyncPage);
-  listen(window,'focus',resyncPage);
-  listen(document,'visibilitychange',resyncPage);
+  listen(window,'rnp-lyric-page-opened',()=>{if(!enabled)return;ensureRnpButton();ensureVinylButton();resyncPage();});
+  listen(window,'rnp-lyric-page-closed',()=>{if(enabled){ensureVinylButton();resyncPage();}});
+  listen(window,'focus',()=>{if(enabled)resyncPage();});
+  listen(document,'visibilitychange',()=>{if(enabled)resyncPage();});
   listen(window,'beforeunload',dispose);
 })();
 

@@ -48,3 +48,31 @@ test('mergeLyrics aligns translations by timestamp and tolerates missing ones',(
  const normalized=C.normalizeLines(merged);
  assert.equal(normalized[0].translation,'你好');assert.equal(normalized.length,2);
 });
+test('parseYrc keeps absolute word timing and ignores mixed JSON credit lines',()=>{
+ const yrc='{"t":0,"c":[{"tx":"作词: "}]}\n[1000,500](1000,250,0)难(1250,250,0)忘\n[2000,1000]\n';
+ const lines=C.parseYrc(yrc);
+ assert.equal(lines.length,2);
+ assert.deepEqual(lines[0].words.map(w=>[w.text,w.time,w.duration]),[['难',1000,250],['忘',1250,250]]);
+ assert.equal(lines[0].text,'难忘');assert.equal(lines[1].text,'');assert.equal(lines[1].duration,1000);
+});
+test('decodeLyrics prefers yrc, aligns translations and keeps word timing',()=>{
+ const data={yrc:{lyric:'[1000,500](1000,250,0)你(1250,250,0)好\n[2000,0](2000,300,0)世(2300,200,0)界\n'},
+  ytlrc:{lyric:'[1000,500](1000,250,0)你(1250,250,0)好\n'}};
+ const lines=C.decodeLyrics(data);
+ assert.equal(lines.length,2);assert.equal(lines[0].translation,'你好');assert.equal(lines[0].words[1].time,1250);
+ assert.equal(lines[1].duration,0);
+});
+test('decodeLyrics collapses instrumental credits to one placeholder at zero',()=>{
+ const data={lrc:{lyric:'[00:00.00] 作曲 : A\n[00:01.00] 编曲 : B\n[00:05.00]纯音乐，请欣赏\n[02:55.29] OP : C\n'}};
+ const lines=C.decodeLyrics(data);
+ assert.deepEqual(lines,[{time:0,duration:0,text:'纯音乐，请欣赏',translation:'',words:[]}]);
+ assert.deepEqual(C.decodeLyrics({lrc:{lyric:'[00:00.00] 作曲 : A\n[00:01.00] 编曲 : B\n'}}),[],'credits without music tag mean no lyrics');
+ const vocal=C.decodeLyrics({lrc:{lyric:'[00:00.00] 作曲 : A\n[00:05.00]First line\n'}});
+ assert.equal(vocal.length,2,'vocal songs keep their rows');
+});
+test('decodeLyrics falls back to LRC and derives line durations',()=>{
+ const data={lrc:{lyric:'{"t":0,"c":[{"tx":"作词: "}]}\n[00:01.00]First\n[00:03.50]Second\n'},tlyric:{lyric:'[00:01.00]第一'}};
+ const lines=C.decodeLyrics(data);
+ assert.deepEqual(lines.map(l=>l.text),['First','Second']);
+ assert.equal(lines[0].duration,2500);assert.equal(lines[0].translation,'第一');
+});

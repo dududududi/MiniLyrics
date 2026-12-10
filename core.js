@@ -13,7 +13,8 @@
     const lines = input.slice(0, 5000).filter(l => l && typeof l==='object').map(l => {
       const time = Math.max(0, finite(l.time ?? l.startTime ?? l.start));
       let text = wellFormed(l.originalLyric ?? l.lyric ?? l.text ?? l.content ?? '');
-      const words = (Array.isArray(l.dynamicLyric) ? l.dynamicLyric : []).slice(0, 500).filter(w => w && typeof w==='object').map(w => {
+      const wordSource = Array.isArray(l.dynamicLyric) ? l.dynamicLyric : (Array.isArray(l.words) ? l.words : []);
+      const words = wordSource.slice(0, 500).filter(w => w && typeof w==='object').map(w => {
         const t = finite(w.time);
         return {text: wellFormed(w.word ?? w.text ?? ''), time: options.wordTiming === 'relative' ? time + t : t,
           duration: Math.max(1, finite(w.duration, 1))};
@@ -106,6 +107,78 @@
     }
     return parseLrc(text).map(line=>({time:line.time,text:line.text,translation:translated.get(Math.round(line.time/10))||''}));
   }
-  const api={finite, wellFormed, normalizeLines, metadata, createPlaybackState, parseLrc, mergeLyrics};
+  // NetEase word-level (YRC) lines: [start,duration](wordStart,wordDuration,0)word...
+  // Non-YRC lines (JSON credits mixed into the same payload) are ignored.
+  function parseYrc(text){
+    const out=[],seen=new Set(),head=/^\[(\d{1,10}),(\d{1,10})\]/;
+    for(const raw of String(text??'').split(/\r?\n/)){
+      let rest=raw.trim(),times=[],m;
+      while((m=head.exec(rest))){
+        times.push([+m[1],+m[2]]);
+        rest=rest.slice(m[0].length).trim();
+      }
+      if(!times.length)continue;
+      const words=[];let plain='';
+      const word=/\((\d{1,10}),(\d{1,10}),\d+\)([^()]*)/g;
+      let w;
+      while((w=word.exec(rest))){
+        const wordText=w[3];
+        if(!wordText)continue;
+        words.push({text:wordText,time:+w[1],duration:Math.max(1,+w[2])});
+        plain+=wordText;
+      }
+      if(!plain)plain=rest.replace(/\(\d+,\d+,\d+\)/g,'');
+      for(const [time,duration] of times){
+        const key=time+'|'+plain;
+        if(seen.has(key))continue;
+        seen.add(key);
+        out.push({time,duration:Math.max(0,duration),text:plain,words:words.map(word=>({...word}))});
+      }
+    }
+    return out.sort((a,b)=>a.time-b.time);
+  }
+  // Line duration is required by the row/interlude animation; derive it from
+  // the next timestamp when the provider only ships start times.
+  function fillDurations(lines){
+    for(let i=0;i<lines.length;i++){
+      if(lines[i].duration>0)continue;
+      const next=lines[i+1];
+      lines[i].duration=next?Math.max(0,next.time-lines[i].time):0;
+    }
+    return lines;
+  }
+  // NetEase ships instrumental tracks as production credits plus a
+  // "纯音乐，请欣赏" marker a few seconds in. Collapsing them to a single
+  // line at 0 prevents a bogus prelude-dot intro (and credit line flashing).
+  const creditTag=/^(作词|作曲|编曲|制作人|出品|监制|混音|母带|录音|和声|吉他|贝斯|鼓|键盘|弦乐|发行|词|曲|OP|SP)\s*[:：]/i;
+  const instrumentalTag=/纯音乐|请欣赏|instrumental/i;
+  function collapseInstrumental(lines){
+    const real=lines.filter(line=>line.text||line.translation||line.words.length);
+    if(!real.length||real.some(line=>line.words.length))return null;
+    const texted=real.filter(line=>line.text);
+    if(!texted.length||!texted.every(line=>creditTag.test(line.text)||instrumentalTag.test(line.text)))return null;
+    const marker=texted.find(line=>instrumentalTag.test(line.text));
+    return marker?[{time:0,duration:0,text:marker.text,translation:marker.translation||'',words:[]}]:[];
+  }
+  // Decode the NetEase lyric payload: prefer word-level yrc, then plain LRC.
+  function decodeLyrics(data){
+    if(!data||typeof data!=='object')return [];
+    const yrc=typeof data.yrc?.lyric==='string'?data.yrc.lyric:'';
+    const lrc=typeof data.lrc?.lyric==='string'?data.lrc.lyric:'';
+    const tlyric=typeof data.tlyric?.lyric==='string'?data.tlyric.lyric:'';
+    const ytlrc=typeof data.ytlrc?.lyric==='string'?data.ytlrc.lyric:'';
+    let lines=yrc?parseYrc(yrc):[];
+    if(!lines.length)lines=parseLrc(lrc).map(line=>({time:line.time,duration:0,text:line.text,words:[]}));
+    const translated=new Map();
+    for(const line of (ytlrc?parseYrc(ytlrc):[]))if(line.text)translated.set(Math.round(line.time/10),line.text);
+    if(!translated.size)for(const line of parseLrc(tlyric))if(line.text&&!translated.has(Math.round(line.time/10)))translated.set(Math.round(line.time/10),line.text);
+    const merged=lines.map(line=>({time:line.time,duration:line.duration,text:line.text,words:line.words,
+      translation:translated.get(Math.round(line.time/10))||''}));
+    const instrumental=collapseInstrumental(merged);
+    if(instrumental!==null)return instrumental;
+    fillDurations(merged);
+    return merged;
+  }
+  const api={finite, wellFormed, normalizeLines, metadata, createPlaybackState, parseLrc, mergeLyrics, parseYrc, fillDurations, decodeLyrics};
   if(typeof module!=='undefined') module.exports=api; else root.MiniLyricsCore=api;
 })(typeof window!=='undefined'?window:globalThis);

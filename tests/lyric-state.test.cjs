@@ -30,3 +30,20 @@ test('same-track metadata and reconnect retain lyric mode and content',async()=>
  f.closeSocket();await f.open();const m=f.sent.filter(m=>m.type==='lyrics').at(-1);assert.equal(m.mode,'untimed');assert.equal(m.lines[0].text,'read me');
  }finally{f.dispose();}
 });
+test('without RNP the plugin fetches word-level lyrics directly from NetEase',async()=>{
+ const payload={yrc:{lyric:'[1000,500](1000,250,0)你(1250,250,0)好\n[2000,500](2000,200,0)世(2200,300,0)界\n'}};
+ const urls=[];
+ const f=fixture({rnp:false,fetch:async url=>{urls.push(url);return {ok:true,async json(){return payload;}};}});
+ try{
+  await f.open();f.emitTimeline(1500);
+  for(let i=0;i<10;i++)await new Promise(setImmediate);
+  const m=f.sent.filter(x=>x.type==='lyrics').at(-1);
+  assert.ok(m,'direct lyrics are sent');assert.equal(m.mode,'timed');
+  assert.equal(m.lines[0].text,'你好');assert.equal(m.lines[0].words[1].time,1250);
+  assert.ok(urls.some(u=>u.includes('song/lyric/v1')),'the word-level endpoint is used');
+  assert.equal(f.diagnostics().lyricSource,'网易云歌词');
+  f.emitRnp({songId:'123',lyrics:[]});
+  const after=f.sent.filter(x=>x.type==='lyrics').at(-1);
+  assert.equal(after.lines.length,2,'an empty RNP report cannot wipe direct lyrics');
+ }finally{f.dispose();}
+});

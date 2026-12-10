@@ -350,7 +350,13 @@ class App {
  float lyricAnchor()const{return (slotLayout?lyricsCenterY:height/2)+4-(mainRowHeight*(1+contextFontSize/currentFontSize)+11)/2;}
  enum class LyricView {Waiting,StaticPreview,Prelude,Rows};
  bool staticPreview()const{return untimed||(!valid&&!hasClock);}
- LyricView lyricView()const{if(lines.empty())return LyricView::Waiting;if(browseIndex>=0)return LyricView::Rows;if(staticPreview())return LyricView::StaticPreview;return index<0?LyricView::Prelude:LyricView::Rows;}
+ LyricView lyricView()const{
+  if(lines.empty())return LyricView::Waiting;
+  // Rows that only carry empty/interlude markers (pure instrumental tracks)
+  // have nothing to time, so they must not animate the prelude dots.
+  if(preludePreview<0)return LyricView::Waiting;
+  if(browseIndex>=0)return LyricView::Rows;if(staticPreview())return LyricView::StaticPreview;return index<0?LyricView::Prelude:LyricView::Rows;
+ }
  float rowAnchor()const{return lyricAnchor()+(lyricView()==LyricView::Prelude?mainRowHeight+GroupGap:0);}
  bool emptyGroup(const LyricGroup&g)const{return g.content->model.text.empty()&&g.content->model.words.empty()&&!g.translated;}
  bool isInterlude(const Line&line)const{return line.isInterlude||(line.text.empty()&&line.words.empty()&&line.translation.empty());}
@@ -851,8 +857,8 @@ class App {
  }
  void updatePlaceholders(){
   if(lines.empty())preludeDots=InterludeAnimation();
-  placeholder=layout(lyricsReceived&&lines.empty()?L"暂无歌词":L"等待歌词",mainFormat.get());
   preludePreview=-1;for(size_t i=0;i<lines.size();i++){const auto&line=lines[i];if(!line.isInterlude&&(!line.text.empty()||!line.translation.empty()||std::any_of(line.words.begin(),line.words.end(),[](const Word&w){return !w.text.empty();}))){preludePreview=int(i);break;}}
+  placeholder=layout(lyricsReceived&&(lines.empty()||preludePreview<0)?L"暂无歌词":L"等待歌词",mainFormat.get());
  }
  void recordNormalBounds(){if(!hwnd||IsIconic(hwnd))return;RECT r{};if(GetWindowRect(hwnd,&r)&&r.right>r.left&&r.bottom>r.top){normalWindowRect=r;normalWindowScale=scale();hasNormalRect=true;}}
  bool geometry(){

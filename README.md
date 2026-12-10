@@ -1,6 +1,6 @@
 # MiniLyrics
 
-基于 BetterNCM 与 RefinedNowPlayingNext 的 Windows 原生桌面歌词小窗。当前版本 **0.8.3**。
+基于 BetterNCM 的 Windows 原生桌面歌词小窗。当前版本 **0.8.3**。
 
 ## 功能
 
@@ -12,11 +12,11 @@
 
 ## 安装
 
-需要 Windows 10/11 x64、网易云音乐 3.1.11+、BetterNCM ≥ 1.0.0 和 RefinedNowPlayingNext。无需另装 .NET、Node.js 或 WebView2。
+需要 Windows 10/11 x64、网易云音乐 3.1.11+ 和 BetterNCM ≥ 1.0.0；歌词直接取自网易云，无需安装 RefinedNowPlayingNext（安装后可获得其动画曲线与播放页联动）。无需另装 .NET、Node.js 或 WebView2。
 
 1. 从 [dist](dist/) 下载对应版本的 `.plugin` 安装包。
 2. 完全退出网易云音乐和旧 MiniLyrics 小窗，将安装包放入 BetterNCM 数据目录的 `plugins` 文件夹，替换旧包。
-3. 重启网易云，在 MiniLyrics 设置中点击“打开 / 找回小窗”。
+3. 重启网易云，在 MiniLyrics 设置中点击“打开 / 找回小窗”，或在原版歌曲页（右下角“小窗”按钮）/ RNP 播放页点击小窗入口。
 
 升级时请替换完整安装包。开启鼠标穿透后，可在设置页点击“退出鼠标穿透”恢复操作。
 

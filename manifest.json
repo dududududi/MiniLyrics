@@ -9,9 +9,6 @@
   "betterncm_version": ">=1.0.0",
   "ncm-version-req": ">=3.1.11",
   "ncm3-compatible": true,
-  "loadAfter": [
-    "RefinedNowPlayingNext"
-  ],
   "injects": {
     "Main": [
       {
@@ -21,8 +18,5 @@
   },
   "$schema": "https://raw.githubusercontent.com/BetterNCM/BetterNCM-Plugins/refs/heads/master/manifest-schema.json",
   "author_link": "https://github.com/shoebillback",
-  "preview": "preview.png",
-  "requirements": [
-    "RefinedNowPlayingNext"
-  ]
+  "preview": "preview.png"
 }
